@@ -14,11 +14,19 @@ muskmeter.live 爬虫（原型阶段：抓取 + 解析 + 打印/校验，不写�
    变为 UTC-5。首次跨冬令时运行时需人工核对一次（与网页或手抄数据对比）。
 
 用法：
-  python scripts/data_fetcher/fetch_muskmeter.py                          # 抓默认 URL（当前事件窗口），打印差异（不写库）
-  python scripts/data_fetcher/fetch_muskmeter.py --save                   # 同上，并把差异写回本地库（修复假 0 / 补缺）
-  python scripts/data_fetcher/fetch_muskmeter.py --start <unix> --end <unix> --event-id <id>
+  python scripts/data_fetcher/fetch_muskmeter.py                          # 抓默认 URL（滚动窗口），打印矩阵（不写库）
+  python scripts/data_fetcher/fetch_muskmeter.py --save --fill-only       # 同上，并把差异保守回填本地库
+  python scripts/data_fetcher/fetch_muskmeter.py --start <unix> --end <unix>   # 指定历史窗口（回填用）
+  python scripts/data_fetcher/fetch_muskmeter.py --max-age-days 0         # 手动取消时效截止
   python scripts/data_fetcher/fetch_muskmeter.py --html _diag_musk_page.html   # 离线解析已保存的页面
   python scripts/data_fetcher/fetch_muskmeter.py --check                  # 仅对比汇总，不列明细
+
+时效截止（MAX_PUSH_AGE_SECONDS）只对"滚动首页"生效：
+  - 滚动首页（end≈now）只保留最近约 14 天的真实值，更早的小时被网站清零，
+    所以默认丢弃 8 天以前的小时；
+  - 显式指定 --start（或 --url 且 end 在过去）时网站不清零（实测 96 天前的数据
+    与本地库逐格一致），因此**不做截止**，让历史回填能拿到全部数据；
+  - --push 推线上时始终只推最近 8 天（线上每小时跑，推全窗口没有意义）。
 """
 
 import sys
@@ -37,10 +45,16 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 DEFAULT_BASE = "https://www.muskmeter.live/"
 
-# 滚动窗口最边缘（约 15 天前）的小时会被网站清零显示（实测 10-14 00:00：
-# 截图时代 12 条，15 天后的滚动页显示 0）。只推送/保存 8 天内的数据：
-# 覆盖所有活跃事件窗口（7d 系列）+ 余量，且远在失真边缘之内；
-# 更老的历史由本地周更负责。
+# 滚动首页（end≈now）只保留最近约 14 天的真实值，更早的小时会被网站清零显示。
+# 实测边界：同一日期 11-08，滚动首页给 8 条（0~20 点全 0），显式 start/end 窗口
+# 给 30 条——清零范围精确落在"距今 14 天之前"。
+#
+# 因此时效截止的正确作用域是：
+#   1. 默认滚动窗口（未指定 start）：只保留 8 天内，覆盖所有活跃事件窗口（7d）+ 余量；
+#   2. 显式历史窗口（--start，或 --url 且 end 在过去）：网站**不清零**（实测 96 天前
+#      的数据与本地库逐格一致，比值 1.00），全量保留——历史回填靠这条路径；
+#   3. --push 推线上：始终只推最近 8 天（见 main）。
+# 早期实现是"一刀切全局截止"，把第 2 条路径也砍了，导致本地库一断档就补不回来。
 MAX_PUSH_AGE_SECONDS = 8 * 86400
 
 def _default_url() -> str:
@@ -287,23 +301,68 @@ def parse_heatmap(html: str, end_ts: int):
 
 
 def print_matrix(records, n_days=15):
-    """按 天×小时 矩阵打印（future 标 *）"""
-    from itertools import groupby
+    """按 天×小时 矩阵打印（future 标 *，缺格显示 —）
+
+    注意：records 可能不含某天的全部 24 小时——8 天时效截止会把窗口最旧那天
+    切掉一半（例如 11-14 只留下 21/22/23 点）。因此按 (日期, 小时) 建字典查，
+    缺格打印 —，不能用 next() 假定每格都有记录。
+    """
     by_date = {}
     for r in records:
-        by_date.setdefault(r['date_et'], []).append(r)
+        by_date.setdefault(r['date_et'], {})[r['hour']] = r
     dates = sorted(by_date)
     print(f"{'hour':>6} | " + " ".join(f"{d[5:]:>4}" for d in dates))
     for hour in range(24):
         row = []
         for d in dates:
-            r = next(x for x in by_date[d] if x['hour'] == hour)
+            r = by_date[d].get(hour)
+            if r is None:  # 该小时已被 8 天时效截止丢弃
+                row.append(f"{'—':>4}")
+                continue
             v = '  —' if r['count'] is None else f"{r['count']:>3}"
             if r['future']:
                 v += '*'
             row.append(f"{v:>4}")
         print(f"{hour:02d}:00 | " + " ".join(row))
-    print("(* = 未来时间，仅页面显示 0，不应入库)")
+    print("(* = 未来时间，仅页面显示 0，不应入库；— = 该小时被时效截止丢弃)")
+
+
+def print_daily_summary(records, db=None):
+    """每日体检：非零格数 / 合计，标出疑似被网站清零的日子
+
+    写库前的最后一道人工核对。滚动首页会在 14 天边界处清零，表现为"某天前若干
+    小时全是 0"。传入 db（本地库快照）可区分两种情况：
+      - 窗口被时效截止截断（库里其实已有更全的数据）→ 提示无需处理，不告警；
+      - 真的被网站清零（库里也没有更全的数据）→ 告警。
+    """
+    by_date = {}
+    for r in records:
+        by_date.setdefault(r['date_et'], []).append(r)
+    # 本地库按日的非零格数
+    db_nz = {}
+    for (d, _h), v in (db or {}).items():
+        if v:
+            db_nz[d] = db_nz.get(d, 0) + 1
+
+    print(f"\n=== 每日体检（写库前核对） ===")
+    print(f"{'日期':<12}{'非零格':>7}{'合计':>7}  状态")
+    for d in sorted(by_date):
+        day = [r for r in by_date[d] if not r['future'] and r['count'] is not None]
+        if not day:
+            print(f"{d:<12}{'-':>7}{'-':>7}  （全部为未来/空值，不入库）")
+            continue
+        nz = sum(1 for r in day if r['count'] > 0)
+        total = sum(r['count'] for r in day)
+        known = db_nz.get(d, 0)
+        if known > nz:
+            flag = f"库内已有 {known} 个非零格，本窗口被截断，无需处理"
+        elif nz == 0:
+            flag = "🔴 全零 —— 疑似被网站清零，请先核对再入库"
+        elif nz <= 2:
+            flag = "⚠️ 非零格过少 —— 疑似边缘清零，请人工核对"
+        else:
+            flag = ""
+        print(f"{d:<12}{nz:>7}{total:>7}  {flag}")
 
 
 def _load_db_counts():
@@ -434,6 +493,9 @@ def main():
                         help='PA 推送端点地址')
     parser.add_argument('--key', default=os.environ.get('COLLECT_KEY', ''),
                         help='采集端点秘钥（也可用环境变量 COLLECT_KEY）')
+    parser.add_argument('--max-age-days', type=int, default=None,
+                        help='手动指定时效截止天数（0 = 不截止）。不传则自动判断：'
+                             '滚动首页 8 天，显式历史窗口不截止')
     parser.add_argument('--check', action='store_true', help='仅对比汇总，不列明细')
     args = parser.parse_args()
 
@@ -462,15 +524,36 @@ def main():
 
     title, records = parse_heatmap(html, end_ts)
 
-    # 丢弃超过 8 天的边缘小时（滚动窗口最边缘会被网站清零显示，防止污染历史）
-    cutoff = time.time() - MAX_PUSH_AGE_SECONDS
-    dropped = sum(1 for r in records if not r['future'] and r['ts_utc'] < cutoff)
-    records = [r for r in records if r['future'] or r['ts_utc'] >= cutoff]
-    if dropped:
-        print(f"  ⚠️ 丢弃 {dropped} 条超过 8 天的边缘小时（滚动页最边缘被网站清零显示）")
+    # ---- 时效门禁（只对滚动首页生效，见 MAX_PUSH_AGE_SECONDS 注释） ----
+    explicit_window = bool(args.start) or (
+        bool(args.url) and (time.time() - end_ts) > 86400)
+    if args.max_age_days is not None:
+        max_age = args.max_age_days * 86400
+    else:
+        max_age = 0 if explicit_window else MAX_PUSH_AGE_SECONDS
+
+    if max_age:
+        cutoff = time.time() - max_age
+        dropped = sum(1 for r in records if not r['future'] and r['ts_utc'] < cutoff)
+        records = [r for r in records if r['future'] or r['ts_utc'] >= cutoff]
+        if dropped:
+            print(f"  ⚠️ 丢弃 {dropped} 条超过 {max_age // 86400} 天的边缘小时"
+                  f"（滚动首页最边缘被网站清零显示）")
+    else:
+        why = '手动 --max-age-days 0' if args.max_age_days is not None else '显式历史窗口'
+        print(f"  ℹ️ {why}：不做时效截止（网站对显式窗口不清零）")
 
     print(f"\n📌 页面事件: {title}")
     print(f"📊 解析出 {len(records)} 条 (日期×小时) 记录")
+
+    # 写库/推送前先做每日体检，让清零痕迹在落库前暴露出来
+    if args.save or args.push:
+        try:
+            db_snapshot = _load_db_counts()
+        except Exception as e:  # GA runner 上没有本地库，属正常
+            db_snapshot = None
+            print(f"  （体检未对照本地库：{e}）")
+        print_daily_summary(records, db_snapshot)
 
     if args.save:
         mode = '保守回填（fill-only，只修 0/缺失）' if args.fill_only \
@@ -479,9 +562,12 @@ def main():
         save_to_db(records, fill_only=args.fill_only, apply=True)
 
     if args.push:
-        # 推送到 PA 线上库：只推过去时间且有值的小时
+        # 推送到 PA 线上库：只推最近 8 天、过去时间且有值的小时
+        # （线上每小时跑，只需新增；全窗口重推会把 payload 撑大且无意义）
+        push_cutoff = time.time() - MAX_PUSH_AGE_SECONDS
         hours = [[r['ts_utc'], r['count']] for r in records
-                 if not r['future'] and r['count'] is not None]
+                 if not r['future'] and r['count'] is not None
+                 and r['ts_utc'] >= push_cutoff]
         if not args.key:
             raise SystemExit("❌ 缺少秘钥：--key 或环境变量 COLLECT_KEY")
         import requests
