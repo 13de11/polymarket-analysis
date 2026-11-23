@@ -10,7 +10,7 @@ IN-7：把原 update_tweet_explorer（约 180 行）里的计算逻辑拆成两�
 from dash import html, dcc, Input, Output, callback, no_update
 import plotly.graph_objects as go
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from src.dash_app.utils.stats_loader import (
     get_event_timeline_events,
@@ -18,11 +18,24 @@ from src.dash_app.utils.stats_loader import (
     get_event_time_range,
     get_latest_data_hour,
 )
+from src.dash_app.utils.data_loader import get_event_end_ts
 
 
-# 「最新数据」所在的单元格底色（表格本身是暖色系，用冷色标出来最清楚）
-_HL_CELL = '#a5d8ff'
-_HL_HEADER = '#bcd7ef'
+# 单元格三种状态（区别于原来的「活跃/不活跃」两态）：
+#   IN     —— 在统计期内，正常着色
+#   PAST   —— 统计期外、但时间已经过去（事件开始前 / 结束后的日期）
+#   FUTURE —— 时间还没到（7d/30d 模式下的今天剩余小时、进行中事件的未来时段）
+_ST_IN = 'in'
+_ST_PAST = 'past'
+_ST_FUTURE = 'future'
+
+# 两档灰要能一眼分开：期外已过用中等灰，未来用很淡的灰（偏冷，与 0 条的淡绿区分开）
+_COLOR_PAST = '#dee2e6'
+_COLOR_FUTURE = '#eef1f3'
+
+# 单格描边（html.Table 才能做，这是换掉 Plotly Table 的主要原因）
+_BORDER_NOW = '2px solid #f59f00'      # 橙框：当前小时
+_BORDER_START = '2px solid #1c7ed6'    # 蓝框：事件开始那一格
 
 
 # ========== 纯计算辅助（IN-7 拆出） ==========
@@ -121,21 +134,29 @@ def _compute_stats(df, stat_start_dt, stat_end_dt):
     hours = [int(h) for h in pivot.index.tolist()]
     dates = [d for d in pivot.columns.tolist()]
 
-    def _in_stat_period(date_str, hour_str):
-        if stat_start_dt is None or stat_end_dt is None:
-            return True
-        try:
-            dt = pd.to_datetime(date_str) + pd.Timedelta(hours=int(hour_str))
-            return stat_start_dt <= dt <= stat_end_dt
-        except (ValueError, TypeError):
-            return True
+    # 当前 UTC 时刻（naive，与 stat_start_dt / stat_end_dt 同口径比较）
+    now_dt = pd.Timestamp(datetime.now(timezone.utc).replace(tzinfo=None))
 
-    active = pd.DataFrame(
-        [[_in_stat_period(dates[j], f"{hours[i]:02d}") for j in range(len(dates))]
+    def _cell_state(date_str, hour_int):
+        """单格三态判定：未来 > 统计期内 > 期外已过（顺序不能换）"""
+        try:
+            cell_dt = pd.to_datetime(date_str) + pd.Timedelta(hours=hour_int)
+        except (ValueError, TypeError):
+            return _ST_IN
+        if cell_dt > now_dt:
+            return _ST_FUTURE
+        if stat_start_dt is None or stat_end_dt is None:
+            return _ST_IN
+        return _ST_IN if stat_start_dt <= cell_dt <= stat_end_dt else _ST_PAST
+
+    state = pd.DataFrame(
+        [[_cell_state(dates[j], hours[i]) for j in range(len(dates))]
          for i in range(len(hours))],
         index=pivot.index,
         columns=pivot.columns,
     )
+    # active 只表示「是否计入统计」：未来和期外都不计入
+    active = state.eq(_ST_IN)
 
     # 总量 / 行均 / 列总 —— 只在 active 单元格上统计
     total_tweets = 0
@@ -160,6 +181,26 @@ def _compute_stats(df, stat_start_dt, stat_end_dt):
                 active_vals.append(int(pivot.iloc[i, j]))
         col_total_values.append(sum(active_vals) if active_vals else 0)
     col_total = pd.Series(col_total_values, index=pivot.columns)
+
+    # 逐日趋势：跟前一天比。当天还没过完时趋势没意义，用 '…' 标注
+    today_str = now_dt.strftime('%Y-%m-%d')
+    col_trend_values = []
+    for j, _d in enumerate(dates):
+        if j == 0:
+            col_trend_values.append('—')
+            continue
+        cur_v = float(col_total.iloc[j])
+        prev_v = float(col_total.iloc[j - 1])
+        if _d == today_str:
+            col_trend_values.append('…')
+        elif prev_v <= 0:
+            col_trend_values.append('—')
+        elif cur_v > prev_v * 1.1:
+            col_trend_values.append('↑')
+        elif cur_v < prev_v * 0.9:
+            col_trend_values.append('↓')
+        else:
+            col_trend_values.append('→')
 
     all_active_values = [
         int(pivot.iloc[i, j])
@@ -193,16 +234,19 @@ def _compute_stats(df, stat_start_dt, stat_end_dt):
     return {
         'pivot': pivot,
         'active': active,
+        'state': state,
         'hours': hours,
         'dates': dates,
         'row_avg': row_avg,
         'col_total': col_total,
+        'col_trend': col_trend_values,
         'total_tweets': total_tweets,
         'max_val': max_val,
         'avg_per_hour': avg_per_hour,
         'peak_hour': peak_hour,
         'days_count': days_count,
         'trend': trend,
+        'now_dt': now_dt,
     }
 
 
@@ -271,7 +315,11 @@ def render_explorer_section():
         html.Div(id='tweet-explorer-table', style={'overflowX': 'auto', 'marginTop': '10px'}),
         html.Div([
             html.Strong("📖 如何阅读："),
-            html.Span("表格横轴为日期，纵轴为 UTC 小时，单元格颜色深浅表示该时段推文数。Total 行 = 该日期活跃时段推文总数（末格为日均总量）；Avg 列 = 该小时仅统计活跃期的平均推文数；顶部「活跃期平均/小时」卡 = 活跃期平均每小时推文数，与表格同口径。仅活跃期（事件时间范围内）的数据会着色统计，其余显示为灰色。浅蓝色格 = 最新采集到的那一小时（随数据更新自动移动，若当前筛选范围不含该小时则不显示）。",
+            html.Span("表格横轴为日期，纵轴为 UTC 小时，绿色深浅表示该时段推文数（越深越多）。"
+                      "深灰格 = 该时段不在事件统计期内且已经过去；极淡格 = 时间还没到（未来）。"
+                      "橙框 = 当前最新数据所在的小时（随数据更新自动移动）；蓝框 = 事件统计周期的起点。"
+                      "Total 行 = 该日期统计期内推文合计（末格为日均）；Avg 列 = 该小时仅统计期内的平均值；"
+                      "Trend 行 = 与前一天相比的升降（… 表示当天还没过完，趋势暂不成立）。",
                       style={'color': '#495057', 'fontSize': '12px'}),
             html.Br(),
             html.Strong("💡 统计意义："),
@@ -291,13 +339,17 @@ def render_explorer_section():
 def populate_event_dropdown(series, pathname):
     if pathname != '/insights':
         return no_update
-    events_df = get_event_timeline_events(series)
+    # include_active=True：正在跑的事件也要能选（原来被 SQL 直接过滤掉了）
+    events_df = get_event_timeline_events(series, include_active=True)
     if events_df.empty:
         return []
-    return [
-        {'label': row['slug'].replace('elon-musk-of-tweets-', ''), 'value': row['id']}
-        for _, row in events_df.iterrows()
-    ]
+    options = []
+    for _, row in events_df.iterrows():
+        label = row['slug'].replace('elon-musk-of-tweets-', '')
+        if 'is_active' in events_df.columns and bool(row['is_active']):
+            label += '（进行中）'
+        options.append({'label': label, 'value': row['id']})
+    return options
 
 
 # ========== 回调 2：切换输入区显示 ==========
@@ -362,6 +414,8 @@ def update_tweet_explorer(mode, event_id, start_date, end_date, pathname):
     dates = stats['dates']
     pivot = stats['pivot']
     active = stats['active']
+    state = stats['state']
+    stat_start_dt = rng['stat_start_dt']
     row_avg = stats['row_avg']
     col_total = stats['col_total']
     max_val = stats['max_val']
@@ -377,6 +431,22 @@ def update_tweet_explorer(mode, event_id, start_date, end_date, pathname):
     latest = get_latest_data_hour()
     cur_date = latest.get('date')
     cur_hour = latest.get('hour')
+
+    # ---- 渲染：事件倒计时（只在「事件」模式下、且事件还没结束时出现） ----
+    # 秒级跳动交给 assets/countdown.js 读 data-end-ts，服务端只渲染一次
+    countdown_bar = None
+    if mode == 'event' and event_id:
+        end_ts = get_event_end_ts(event_id)
+        if end_ts and end_ts > int(datetime.now(timezone.utc).timestamp()):
+            countdown_bar = html.Div([
+                html.Span("⏳ 距离事件结束 ", style={'fontWeight': 'bold'}),
+                html.Span("--", **{'data-end-ts': str(end_ts)},
+                          style={'fontFamily': 'Menlo, Consolas, monospace',
+                                 'fontWeight': 'bold', 'color': '#e8590c',
+                                 'fontSize': '15px'}),
+            ], style={'padding': '8px 12px', 'backgroundColor': '#fff4e6',
+                      'border': '1px solid #ffd8a8', 'borderRadius': '6px',
+                      'marginBottom': '10px', 'fontSize': '13px', 'color': '#495057'})
 
     # ---- 渲染：统计卡片 ----
     stats_cards = html.Div([
@@ -411,87 +481,119 @@ def update_tweet_explorer(mode, event_id, start_date, end_date, pathname):
     })
 
     # ---- 渲染：矩阵表 ----
-    header_vals = ['小时'] + dates + ['Avg']
+    # 用 html.Table 而不是 Plotly Table：Plotly 表格无法给「单个格」描边，
+    # 而参考图的橙框（当前小时）和蓝框（事件开始）正是单格边框。
+    def _green_cell(val):
+        """绿色阶：0 条淡绿 → 峰值深绿；深底自动换白字"""
+        if val <= 0:
+            return '#f4fbf6', '#868e96'
+        t = min(val / max_val, 1.0) if max_val > 0 else 0
+        r = int(224 - t * 197)
+        g = int(247 - t * 153)
+        b = int(231 - t * 199)
+        return f'rgb({r},{g},{b})', ('#ffffff' if t > 0.55 else '#1b3a24')
 
-    def get_color(value):
-        if value == 0:
-            return '#fef9e7'
-        intensity = min(value / max_val, 1.0) if max_val > 0 else 0
-        r = 255
-        g = int(248 - intensity * 180)
-        b = int(230 - intensity * 200)
-        return f'rgb({r}, {g}, {b})'
+    td_base = {
+        'padding': '3px 7px', 'textAlign': 'center', 'fontSize': '11px',
+        'border': '1px solid #e9ecef', 'minWidth': '44px',
+    }
 
-    cell_vals = []
+    start_cell = None
+    if stat_start_dt is not None:
+        start_cell = (stat_start_dt.strftime('%Y-%m-%d'), int(stat_start_dt.hour))
+
+    # 表头
+    head = [html.Th('小时', style={**td_base, 'backgroundColor': '#f1f3f5',
+                                   'fontWeight': 'bold', 'color': '#2c3e50'})]
+    for _d in dates:
+        h_style = {**td_base, 'backgroundColor': '#f1f3f5',
+                   'fontWeight': 'bold', 'color': '#2c3e50'}
+        if cur_date and _d == cur_date:
+            h_style['backgroundColor'] = '#d3f9d8'   # 当前数据所在日：淡绿
+        head.append(html.Th(_d, style=h_style))
+    head.append(html.Th('AVG', style={**td_base, 'backgroundColor': '#f1f3f5',
+                                      'fontWeight': 'bold', 'color': '#2c3e50'}))
+    table_rows = [html.Tr(head)]
+
+    # 数据行
     for i, hour_val in enumerate(hours):
-        row = [f"{hour_val:02d}:00"]
-        for j in range(len(dates)):
-            # 是否「最新数据」那一格（日期 + 小时都对上）
-            is_now = (cur_date is not None
-                      and dates[j] == cur_date
-                      and int(hour_val) == int(cur_hour))
-            if active.iloc[i, j]:
-                val = int(pivot.iloc[i, j])
-                row.append({'value': val,
-                            'color': _HL_CELL if is_now else get_color(val)})
+        cells = [html.Td(f"{hour_val:02d}",
+                         style={**td_base, 'backgroundColor': '#f8f9fa',
+                                'color': '#495057', 'fontWeight': 'bold'})]
+        for j, _d in enumerate(dates):
+            st = state.iloc[i, j]
+            val = int(pivot.iloc[i, j])
+            style = dict(td_base)
+            if st == _ST_FUTURE:
+                style.update({'backgroundColor': _COLOR_FUTURE, 'color': '#dee2e6'})
+                txt = ''
+            elif st == _ST_PAST:
+                style.update({'backgroundColor': _COLOR_PAST, 'color': '#868e96'})
+                txt = val if val else ''
             else:
-                row.append({'value': '',
-                            'color': _HL_CELL if is_now else '#e8e8e8'})
-        row.append({'value': round(row_avg.iloc[i], 1), 'color': '#eaf2f8'})
-        cell_vals.append(row)
+                bg, fg = _green_cell(val)
+                style.update({'backgroundColor': bg, 'color': fg})
+                txt = val
 
-    total_row = ['Total']
+            # 单格描边：当前小时优先于事件开始
+            if cur_date is not None and _d == cur_date and int(hour_val) == int(cur_hour):
+                style['border'] = _BORDER_NOW
+            elif start_cell and _d == start_cell[0] and int(hour_val) == start_cell[1]:
+                style['border'] = _BORDER_START
+            cells.append(html.Td(txt, style=style))
+
+        cells.append(html.Td(round(row_avg.iloc[i], 1),
+                             style={**td_base, 'backgroundColor': '#eef7f1',
+                                    'color': '#2b8a3e'}))
+        table_rows.append(html.Tr(cells))
+
+    # Total 行
+    total_cells = [html.Td('Total', style={**td_base, 'backgroundColor': '#f1f3f5',
+                                           'fontWeight': 'bold', 'color': '#2c3e50'})]
     for j in range(len(dates)):
-        total_row.append({'value': int(col_total.iloc[j]), 'color': '#e8e8e8'})
-    # F4: 末格从 total/24（多天时=均值×天数，语义错位）改为日均总量，
-    # 与 Total 行各日期的"全天合计"同口径
+        total_cells.append(html.Td(int(col_total.iloc[j]),
+                                   style={**td_base, 'backgroundColor': '#f8f9fa',
+                                          'fontWeight': 'bold', 'color': '#2c3e50'}))
     avg_all = (round(total_tweets / len(dates), 1) if dates else 0)
-    total_row.append({'value': avg_all, 'color': '#e8e8e8'})
-    cell_vals.append(total_row)
+    total_cells.append(html.Td(avg_all, style={**td_base, 'backgroundColor': '#f8f9fa',
+                                               'fontWeight': 'bold', 'color': '#2c3e50'}))
+    table_rows.append(html.Tr(total_cells))
 
-    values_list = []
-    colors_list = []
-    for col_idx in range(len(header_vals)):
-        col_vals = []
-        col_colors = []
-        for row in cell_vals:
-            if isinstance(row[col_idx], dict):
-                col_vals.append(row[col_idx]['value'])
-                col_colors.append(row[col_idx]['color'])
-            else:
-                col_vals.append(row[col_idx])
-                col_colors.append('white')
-        values_list.append(col_vals)
-        colors_list.append(col_colors)
+    # Trend 行（对比前一天；'…' = 当天还没过完，趋势无意义）
+    trend_colors = {'↑': '#2b8a3e', '↓': '#c92a2a', '→': '#868e96',
+                    '—': '#adb5bd', '…': '#adb5bd'}
+    trend_cells = [html.Td('Trend', style={**td_base, 'backgroundColor': '#f1f3f5',
+                                           'fontWeight': 'bold', 'color': '#2c3e50'})]
+    for mark in stats['col_trend']:
+        trend_cells.append(html.Td(mark, style={**td_base, 'backgroundColor': '#f8f9fa',
+                                                'color': trend_colors.get(mark, '#868e96'),
+                                                'fontWeight': 'bold', 'fontSize': '13px'}))
+    trend_cells.append(html.Td('', style={**td_base, 'backgroundColor': '#f8f9fa'}))
+    table_rows.append(html.Tr(trend_cells))
 
-    row_height = 28
-    n_rows = len(hours) + 1 + 1
-    fig_height = max(400, n_rows * row_height + 60)
+    table = html.Table(table_rows,
+                       style={'borderCollapse': 'collapse', 'width': '100%'})
 
-    # 表头：最新数据所在的日期列单独染色（第 0 列是"小时"，所以 +1）
-    header_fill = ['#f1f3f5'] * len(header_vals)
-    if cur_date and cur_date in dates:
-        header_fill[1 + dates.index(cur_date)] = _HL_HEADER
+    def _swatch(bg, label, border='1px solid #dee2e6'):
+        return html.Span([
+            html.Span(style={'display': 'inline-block', 'width': '12px', 'height': '12px',
+                             'backgroundColor': bg, 'border': border,
+                             'borderRadius': '2px', 'marginRight': '4px',
+                             'verticalAlign': 'middle'}),
+            html.Span(label, style={'marginRight': '14px', 'fontSize': '11px',
+                                    'color': '#495057'}),
+        ], style={'display': 'inline-block', 'verticalAlign': 'middle'})
 
-    fig = go.Figure(data=[go.Table(
-        header=dict(
-            values=header_vals,
-            fill_color=header_fill,
-            align='center',
-            font=dict(size=12, color='#2c3e50')
-        ),
-        cells=dict(
-            values=values_list,
-            fill_color=colors_list,
-            align='center',
-            font=dict(size=11, color='#1a1a1a'),
-            format=[''] + ['.0f'] * len(dates) + ['.1f']
-        )
-    )])
+    legend = html.Div([
+        _swatch('#f4fbf6', '0 条'),
+        _swatch('rgb(120,190,140)', '中等'),
+        _swatch('rgb(27,94,32)', '峰值'),
+        _swatch('white', '当前小时', border=_BORDER_NOW),
+        _swatch('white', '事件开始', border=_BORDER_START),
+        _swatch(_COLOR_PAST, '统计期外'),
+        _swatch(_COLOR_FUTURE, '未来（还没到）'),
+    ], style={'marginTop': '8px', 'padding': '6px 8px', 'backgroundColor': '#f8f9fa',
+              'borderRadius': '4px', 'border': '1px solid #e9ecef'})
 
-    fig.update_layout(
-        height=fig_height,
-        margin=dict(l=10, r=10, t=10, b=10)
-    )
-
-    return stats_cards, dcc.Graph(figure=fig)
+    stats_block = stats_cards if countdown_bar is None else html.Div([countdown_bar, stats_cards])
+    return stats_block, html.Div([table, legend])
