@@ -32,6 +32,7 @@ Polymarket_Analysis/
 │       ├── sync_prices.py
 │       ├── import_tweets.py
 │       ├── fetch_muskmeter.py   # muskmeter 推文爬虫（小时计数，替代手抄 Excel）
+│       ├── backfill_history.py  # 历史批量回填（分段抓全文 + fill-only 落库）
 │       ├── fetch_prices_ga.py   # GA 价格采集推送脚本（直连 CLOB → 聚合 → POST 回 PA）
 │       ├── aggregate_prices_tweets.py  # 小时级聚合
 │       ├── build_final_db.py     # 从原始库生成精简库
