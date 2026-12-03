@@ -10,9 +10,9 @@
 
 ```
 Polymarket_Analysis/
-├── .github/workflows/            # GitHub Actions（线上数据每小时自动推送）
-│   ├── musk-tweet-push.yml       #   推文：muskmeter → PA（每小时 :07 UTC）
-│   └── price-push.yml            #   价格：Polymarket → PA（每小时 :23 UTC）
+├── .github/workflows/            # GitHub Actions（线上数据每小时自动推送，每小时两个时间点兜底）
+│   ├── musk-tweet-push.yml       #   推文：muskmeter → PA（每小时 :07 / :37 UTC）
+│   └── price-push.yml            #   价格：Polymarket → PA（每小时 :23 / :53 UTC）
 ├── app_new.py                    # Dash 应用入口
 ├── config.py                     # 路径配置
 ├── requirements.txt
@@ -31,8 +31,8 @@ Polymarket_Analysis/
 │       ├── sync_markets.py
 │       ├── sync_prices.py
 │       ├── import_tweets.py
-│       ├── fetch_muskmeter.py   # muskmeter 推文爬虫（小时计数，替代手抄 Excel）
-│       ├── backfill_history.py  # 历史批量回填（分段抓全文 + fill-only 落库）
+│       ├── fetch_muskmeter.py   # muskmeter 推文爬虫（小时计数，固定 UTC-4；含整窗原子替换）
+│       ├── backfill_history.py  # 历史批量回填（--replace 抓全校验 + 单事务删写；fill-only 保留）
 │       ├── fetch_prices_ga.py   # GA 价格采集推送脚本（直连 CLOB → 聚合 → POST 回 PA）
 │       ├── aggregate_prices_tweets.py  # 小时级聚合
 │       ├── build_final_db.py     # 从原始库生成精简库
@@ -125,6 +125,12 @@ python app_new.py
 
 浏览器打开 `http://localhost:8050`。
 
+> ⚠️ 本机 PATH 的默认 `python` 是 WorkBuddy 自带的，**没装 dash**。请用项目专用环境：
+> ```bash
+> D:/Miniconda/envs/Polymarket_Analysis/python.exe app_new.py
+> ```
+> 依赖（本机实测）：dash 4.4.1 / plotly 5.24.1 / pandas 3.0.3 / numpy 2.4.6 / openpyxl 3.1.5。
+
 ---
 
 ## 🤖 线上自动采集（2026-10-29 上线）
@@ -134,11 +140,11 @@ python app_new.py
 ### 架构
 
 ```
-GitHub Actions（每小时，两个错开的任务）：
-  musk-tweet-push（:07 UTC）
+GitHub Actions（每小时两个错开的任务，各设双 cron 时间点兜底）：
+  musk-tweet-push（:07 / :37 UTC）
     muskmeter.live 抓推文小时计数（WARP 代理过 Vercel 检查）
-    → 解析 → POST /collect/tweets → PA 写 tweet_hourly
-  price-push（:23 UTC）
+    → 解析（固定 UTC-4：网页小时 +4 = UTC）→ POST /collect/tweets → PA 写 tweet_hourly
+  price-push（:23 / :53 UTC）
     GET /collect/tokens 拿活跃市场 token
     → 直连 Polymarket CLOB 拉最近 2 小时 1 分钟价
     → 聚合小时线 → POST /collect/prices-data → PA 写 price_hourly
@@ -195,8 +201,18 @@ PA 端点（秘钥鉴权，均支持 upsert，重复推送幂等）：
   历史回填必须走 `--start/--end`（附带 `--max-age-days 0` 可手动取消截止）；
   线上 GA 推送仍只推最近 8 天。早期"一刀切全局截止"会把历史回填能力一起砍掉，
   导致本地库一断档就补不回来。
-- **页面时区为美东**：爬虫用 America/New_York 换算（自动夏令时）。
-  2026-11-01 美国冬令时后变 UTC-5，首次跨冬令时需人工核对一次
+- **muskmeter 页面小时标签全年固定 UTC-4**（2026-12-03 确认，不随夏令时变）：
+  爬虫解析和写库统一用 `timezone(timedelta(hours=-4))`，`PAGE_TZ` 不再用
+  `America/New_York`。踩过的坑：用 IANA 时区时，11-01 冬令时后自动切 UTC-5，
+  网页 `06:00` 被存成 UTC `11:00`（正确应为 `10:00`），库里 524 行整体晚 1 小时，
+  已通过整窗回填修正。**任何新代码都不许再引入时区自动判断。**
+- **推文统计右边界固定 UTC 16:00**（2026-12-03）：`stats_loader._event_tweet_stats`
+  用 `end_dt.replace(hour=16)` 钉死，左闭右开，最后计入 UTC 15:00 那一格。
+  Polymarket 的 `end_date` 11 月起按冬令时变 `17:00Z`，直接拿来当边界会多算 1 小时
+  （15 个事件共多算 40 条推文）。
+- **本地 CLOB 补价要走代理**：本机代理端口是 **HTTP 21081 / SOCKS 21080**
+  （界面小字容易看成 21880/21881）。分钟价 `fidelity=1` 支持一次拉 **15 天**
+  （约 9434 点/1 秒），现有 `sync_prices.py` 按 1 天切块太慢，批量补历史用 15 天分块。
 - **sqlite3 把 numpy.int64 绑定成 BLOB**（条件永假、静默 0 行）：`run_query` 已统一
   coerce numpy 标量，新代码传参注意
 - **`--force` 类"重建"必须显式全量**（2026-11-04 事故）：`aggregate_prices_tweets.py --force`
@@ -223,8 +239,10 @@ PA 端点（秘钥鉴权，均支持 upsert，重复推送幂等）：
 
 4. 导入推文（Excel → DB，增量；Excel 值修正后需 `--full` 重建，否则已存在的假 0 不会被更新）
    python scripts/data_fetcher/import_tweets.py --full
-   # 或用爬虫直接回填（以 muskmeter 网页为准，只修 0/缺失，不覆盖非零值）：
+   # 或用爬虫保守回填（以 muskmeter 网页为准，只修 0/缺失，不覆盖非零值）：
    python scripts/data_fetcher/fetch_muskmeter.py --save --fill-only
+   # 推荐：整窗原子替换（抓全 → 校验 32 天×24 小时 → 单事务删+写，失败整体回滚）：
+   python scripts/data_fetcher/backfill_history.py --replace --start 2026-11-01 --end 2026-12-02 --apply
 
 5. 聚合小时级数据
    python scripts/data_fetcher/aggregate_prices_tweets.py
@@ -465,9 +483,9 @@ line=dict(color=COLOR_PRIMARY)
 | E6 | 新增「各区间命中次数」柱状图（窗口内，0-39 显示为 ＜40）；热力图样式优化（格子间隙 + 命中/未命中悬停文案） |
 | F7 | 命中判定统一为**结算价口径**（结算时刻 end_date 及之前最后一条价格 > 阈值），`stats_loader._LATEST_PRICE_SUBQUERY` 单一来源，总览/热力图/Tab3 直方图三处统一；修复最热区间 `COUNT(*)` 误数小时行的老 bug |
 | F8 | 数据完整性过滤：价格数据未同步到结算时刻的事件不参与数据分析中心统计（避免已结束事件与命中数不一致）；`get_overview_stats` 增加 `window_days` 参数（None=全系列，首页兼容） |
-| T8 | 新增 muskmeter 推文爬虫 `fetch_muskmeter.py`：SSR 页面直接解析（requests 可过 Vercel 检查），时区用 America/New_York（自动夏令时），支持 `--save --fill-only` 保守回填（只修 0/缺失）与 `--check` 对比 |
+| T8 | 新增 muskmeter 推文爬虫 `fetch_muskmeter.py`：SSR 页面直接解析（requests 可过 Vercel 检查），时区用 America/New_York（自动夏令时；**后于 2026-12-03 改为固定 UTC-4，见 D1**），支持 `--save --fill-only` 保守回填（只修 0/缺失）与 `--check` 对比 |
 
-**口径备注**：muskmeter 不同事件页对同一小时计数可能不一致（当前事件页的上下文列对事件开始日之前的天会丢数据）——爬虫只采事件自身窗口；11-01 美国冬令时后（ET 变 UTC-5）首次运行需人工核对一次时区。
+**口径备注**：muskmeter 不同事件页对同一小时计数可能不一致（当前事件页的上下文列对事件开始日之前的天会丢数据）——爬虫只采事件自身窗口；时区已于 2026-12-03 改为全年固定 UTC-4，不再随夏令时变。
 
 ### 2026-10-29 批次 ✅ 线上自动化部署 + 推文链路攻坚 + 48h 推文图 bug 修复
 
@@ -481,6 +499,18 @@ line=dict(color=COLOR_PRIMARY)
 | A3 | 采集健壮性：/collect/prices 240 秒总熔断 + 逐市场提交（PA 单 worker 防僵尸任务拖死）+ 市场按价格活跃度排序（在打市场优先）+ no_data/fetch_errors 计数分离 + /collect/debug 诊断端点 |
 
 ### 保留项（旧 P2/P3 未重新编号）
+
+### 2026-12-03 批次 ✅ 老平台数据回填 + 时区修复 + 推文页命中口径
+
+| 编号 | 内容 |
+|------|------|
+| D1 | 推文时区从 `America/New_York` 改**固定 UTC-4**（网页小时+4=UTC），清除 524 行冬令时错位数据 |
+| D2 | 推文整窗原子回填：`backfill_history.py --replace` 抓全校验（32天×24h）后单事务删+写，失败整体回滚；默认分段 10 天 |
+| D3 | 价格回填：经本地 HTTP 代理 21081 补 14 个新事件 / 260 市场 / 236 token 分钟价（15 天分块），重跑聚合 + 重建精简库 |
+| D4 | 推文页 `/analysis` 命中区间改为**按推文总数落在档位**判定（`get_tweet_hit_market`），不再用价格反推；回测/Insights/Research 保持价格口径不变 |
+| D5 | 推文统计右边界固定 UTC 16:00（最后计入 15:00），消除冬令时多算 1 小时；修正 10-06 单格错误数据（推文总数 330→327，与 muskmeter EVENT TOTAL 对上） |
+
+**数据现状**：精简库 135 事件 / 2270 市场 / 389,766 价格小时 / 7,824 推文；价格到 12-03 04:00 UTC，推文到 12-03 03:00 UTC；最近 10 个已结束事件回测 10/10 通过。
 
 | 旧编号 | 问题 |
 |--------|------|
@@ -506,6 +536,7 @@ line=dict(color=COLOR_PRIMARY)
 | `research-params-store` State 跨页告警 | 在 /backtest 页时 console 出现 nonexistent object 警告 | 无害（suppress_callback_exceptions 未完全吞 State 校验），不影响功能 |
 | Sharpe 为周期内值非年化值 | 数字偏小（如 0.07），不能与传统年化 Sharpe（1~3）直接比 | 设计如此：7 天数据不该年化，衡量的是回测期内每小时信噪比 |
 | muskmeter 事件页数据不一致 | 当前事件页的上下文列（事件开始日之前的天）可能缺数；旧事件页带错误 eventId 会超时 | 已规避：爬虫只采事件自身窗口；历史回填用各事件自己的 start/end（无需 eventId） |
+| 单格推文数据与网页不符 | 极个别历史格（如 10-06 22:00 曾存 3，网页实为 0），成因不明、属个例 | 已核对修正；如再发现用 `--replace` 整窗原子替换对应窗口即可，不扩大范围 |
 | import_tweets 增量模式不修正旧值 | `INSERT OR IGNORE` 跳过已存在行，Excel 修正的假 0 不会生效 | 已文档化：Excel 值修正后必须 `--full` 重建，或改用爬虫 fill-only 回填 |
 
 ---
@@ -514,12 +545,10 @@ line=dict(color=COLOR_PRIMARY)
 
 - `data/*.db` 不入 git
 - `archives/` 不参与 Web
-- 部署用精简库 `elon_tweets_analysis.db`（约 27 MB，线上由自动采集维护）
+- 部署用精简库 `elon_tweets_analysis.db`（约 34.7 MB，线上由自动采集维护）
 - `_test_*.py` / `_find_*.py` / `_diag*.py` / `_diag_*.html` 为本地调试文件，不入 git
 
 ---
-
-## 📌 版本状态
 
 ## 📌 版本状态
 
@@ -527,6 +556,7 @@ line=dict(color=COLOR_PRIMARY)
 - **审计整改**：**全部完成**——第一批（C1/F1/S4）、第二批（S1/F3/E3/E1/F4/F2，E1 暂缓）、第三批（S2/S3/S5/S6/E4/B3/F5/F6）✅（详见整改路线图）
 - **2026-10-28 批次**：✅ 总览窗口化改造（E5/E6）+ 命中结算价口径统一（F7）+ 数据完整性过滤（F8）+ muskmeter 爬虫（T8）
 - **2026-10-29 批次**：✅ 线上自动采集上线（推文/价格双 GitHub Actions 每小时推送）+ 48h 推文图 bug 修复（numpy BLOB 绑定 + game_start_time 回填）+ 缓存按小时失效
+- **2026-12-03 批次**：✅ 时区固定 UTC-4 + 推文/价格历史回填 + 推文页命中口径改推文总数 + 统计右边界固定（详见整改路线图）
 
 ---
 
