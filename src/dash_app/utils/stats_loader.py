@@ -107,6 +107,58 @@ def _event_tweet_stats(event_row) -> dict:
     return {'total': total, 'peak': peak, 'avg_per_hour': round(total / duration_h, 1)}
 
 
+@lru_cache(maxsize=256)
+def _tweet_hit_market_cached(event_id: str, cache_key: str):
+    """内部：按事件统计区间内的推文总数，找它落在哪个推文档位。
+
+    口径（仅推文页展示用，价格命中口径不变）：
+    - 统计区间与 _event_tweet_stats 一致：game_start_time → end_date（缺则用 start_date）
+    - 档位两端都算：如 0-19 包含 19；range_end 为 NULL 表示无上界（如 580+）
+    - 返回 {'id', 'range_start', 'range_end', 'total_tweets'}，找不到返回 None
+    """
+    from src.dash_app.utils.data_loader import get_markets_by_event
+
+    ev = run_query(
+        "SELECT id, slug, start_date, end_date, game_start_time "
+        "FROM events WHERE id = ?", (event_id,))
+    if ev.empty:
+        return None
+
+    total = _event_tweet_stats(ev.iloc[0])['total']
+    markets = get_markets_by_event(event_id)
+    if markets.empty:
+        return None
+
+    for _, m in markets.iterrows():
+        start = m['range_start']
+        if pd.isna(start):
+            continue
+        end = m['range_end']
+        if total >= int(start) and (pd.isna(end) or total <= int(end)):
+            return {
+                'id': m['id'],
+                'range_start': start,
+                'range_end': end,
+                'total_tweets': total,
+            }
+    return None
+
+
+def get_tweet_hit_market(event_id: str):
+    """按推文总数判定事件命中档位（页面展示用）。按天缓存。"""
+    return _tweet_hit_market_cached(str(event_id), datetime.now().strftime('%Y-%m-%d'))
+
+
+def get_tweet_hit_markets_batch(event_ids: list) -> dict:
+    """批量：返回 {event_id: 命中档位市场信息}，供事件下拉框一次取全。"""
+    result = {}
+    for eid in event_ids:
+        hit = get_tweet_hit_market(eid)
+        if hit:
+            result[str(eid)] = hit
+    return result
+
+
 @lru_cache(maxsize=64)
 def _get_overview_stats_cached(series: str, window_days, cache_key: str) -> dict:
     """内部：带缓存的窗口化总览统计。cache_key 为当日日期，每日自动失效

@@ -9,14 +9,15 @@ import pandas as pd
 import time
 from datetime import datetime
 
-from src.dash_app.utils.stats_loader import HIT_THRESHOLD
+from src.dash_app.utils.stats_loader import (
+    get_tweet_hit_market,
+    get_tweet_hit_markets_batch,
+)
 from src.dash_app.utils.data_loader import (
     get_elon_tweet_events,
     get_markets_by_event,
-    get_target_market,
     get_price_data,
     get_tweet_data,
-    get_target_markets_batch,
     get_top_markets_by_price,
     get_event_end_ts,
     is_event_active,
@@ -50,10 +51,8 @@ def layout():
             ], style={'display': 'inline-block', 'marginRight': 30}),
             html.Div([
                 html.Span("🎯 ", style={'fontSize': '18px'}),
-                html.Strong("命中市场"),
-                html.Span(" | 仅对已结束事件：最后一个 ", style={'margin': '0 5px'}),
-                html.Code(f"price_last > {HIT_THRESHOLD}"),
-                html.Span(" 的市场", style={'margin': '0 5px'}),
+                html.Strong("命中区间"),
+                html.Span(" | 仅对已结束事件：事件期间推文总数落在的档位", style={'margin': '0 5px'}),
             ], style={'display': 'inline-block'}),
         ], style={
             'padding': '10px 15px',
@@ -96,7 +95,7 @@ def layout():
             html.Div([
                 html.Label("默认显示:", style={'fontWeight': 'bold', 'fontSize': '14px'}),
                 html.Div([
-                    html.Span("已结束 → 🎯 命中市场±2",
+                    html.Span("已结束 → 🎯 推文命中档±2",
                               style={'color': '#28a745',
                                      'fontWeight': 'bold',
                                      'display': 'block'}),
@@ -170,8 +169,8 @@ def layout():
                     html.Span("：鼠标悬停在推文柱状图上，tooltip 中会显示")
                 ]),
                 html.Li([
-                    html.Strong("⭐ 命中市场"),
-                    html.Span(f"：最后一个价格 > {HIT_THRESHOLD} 的市场（即该区间最终「达成」），红色线高亮")
+                    html.Strong("⭐ 命中区间"),
+                    html.Span("：事件统计区间内推文总数落在的档位（两端含边界），红色线高亮")
                 ]),
                 html.Li([
                     html.Strong("⏳ 进行中事件"),
@@ -222,10 +221,10 @@ def update_events(series, pathname, _version):
     if events_df.empty:
         return [], None
 
-    # 命中市场只对已结束事件有意义（进行中事件还没结算价），
-    # 因此只把这些事件送去批量查命中市场，省一次无用查询。
+    # 命中区间按推文总数判定，只对已结束事件有意义；
+    # 进行中事件的推文总数还在涨，不参与判定。
     finished_ids = events_df.loc[~events_df['is_active'].astype(bool), 'id'].tolist()
-    targets_map = get_target_markets_batch(finished_ids)
+    targets_map = get_tweet_hit_markets_batch(finished_ids)
 
     event_options = []
     for _, row in events_df.iterrows():
@@ -233,7 +232,7 @@ def update_events(series, pathname, _version):
             # 未结算：不显示"命中: x-y"（那个是当前最高价市场，会被误读成命中）
             label = f"{row['slug']} (进行中)"
         else:
-            target = targets_map.get(row['id'])
+            target = targets_map.get(str(row['id']))
             if target:
                 r_start = int(target['range_start'])
                 r_end = int(target['range_end']) if target['range_end'] and not pd.isna(target['range_end']) else '∞'
@@ -322,7 +321,7 @@ def update_markets(event_id, pathname):
             label = f"{r_start}-{int(row['range_end'])}"
         options.append({'label': label, 'value': row['id']})
 
-    # ---- 进行中事件：没有结算时刻，不存在"命中市场" ----
+    # ---- 进行中事件：推文总数未定型，不存在"命中区间" ----
     # 按当前最新价格降序取前 5（价格最高的就是正在打的热门区间）
     if is_event_active(event_id):
         top_df = get_top_markets_by_price(event_id, 5)
@@ -335,7 +334,7 @@ def update_markets(event_id, pathname):
                 f"，默认显示当前价格最高的 {len(selected_ids)} 个市场")
         return options, selected_ids, {}, hint
 
-    target = get_target_market(event_id)
+    target = get_tweet_hit_market(event_id)
 
     if target:
         target_id = target['id']
@@ -353,11 +352,11 @@ def update_markets(event_id, pathname):
         else:
             target_range = f"{r_start}-{int(target['range_end'])}"
 
-        hint = f"🎯 默认选中命中市场 {target_range} 及其前后各2个 (共 {len(selected_ids)} 个)"
+        hint = f"🎯 推文总数 {target['total_tweets']:,} 条，落在 {target_range}；默认选中该档及前后各2个 (共 {len(selected_ids)} 个)"
     else:
         selected_ids = markets_df.head(5)['id'].tolist()
         target_info = {}
-        hint = f"⚠️ 未找到 price_last > {HIT_THRESHOLD} 的市场，默认显示前5个"
+        hint = "⚠️ 推文总数未落在任何档位，默认显示前5个"
 
     return options, selected_ids, target_info, hint
 
@@ -563,7 +562,7 @@ def update_chart(event_id, selected_market_ids, price_type, target_info, pathnam
             else:
                 target_range = f"{r_start}-{int(target_row.iloc[0]['range_end'])}"
             stats_items.append(html.Span([
-                html.Strong("🎯 命中市场: "),
+                html.Strong("🎯 命中区间（推文总数）: "),
                 html.Span(target_range, style={'color': '#d62728', 'fontWeight': 'bold'})
             ]))
 
