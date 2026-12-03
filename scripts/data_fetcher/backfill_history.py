@@ -21,7 +21,6 @@ import sys
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -29,7 +28,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from scripts.data_fetcher import fetch_muskmeter as fm
 
 DEFAULT_START = '2026-01-11'   # muskmeter 数据起点（实测更早日期全 0）
-TZ = ZoneInfo(fm.PAGE_TZ)
+TZ = fm.PAGE_TZ                # 页面固定 UTC-4，不随夏令时变化（网页小时 + 4 = UTC）
 
 
 def _ts(d: date) -> int:
@@ -50,7 +49,7 @@ def build_segments(start: date, end: date, step: int):
 def main():
     ap = argparse.ArgumentParser(description="muskmeter 历史批量回填")
     ap.add_argument('--start', default=DEFAULT_START, help='起始日期 YYYY-MM-DD')
-    ap.add_argument('--end', default=None, help='结束日期（默认今天，美东）')
+    ap.add_argument('--end', default=None, help='结束日期（默认今天，按页面固定 UTC-4）')
     ap.add_argument('--step', type=int, default=18, help='每段天数（默认 18）')
     ap.add_argument('--sleep', type=float, default=2.0, help='段间隔秒数')
     ap.add_argument('--apply', action='store_true', help='实际写库（默认只报告）')

@@ -9,9 +9,10 @@ muskmeter.live 爬虫（原型阶段：抓取 + 解析 + 打印/校验，不写�
 - 另有 Total / Trend 两种特殊行（跳过）
 - 未来日期的格子显示 0（过滤，不入库）
 
-时区：页面矩阵为美东时间（用户确认比 UTC 早 4 小时）。
-⚠️ 用 America/New_York 时区换算（自动处理夏令时）：2026-11-01 美国结束夏令时后
-   变为 UTC-5。首次跨冬令时运行时需人工核对一次（与网页或手抄数据对比）。
+时区：muskmeter 网页的小时标签全年固定 UTC-4，不随美国夏令时变化。
+因此换算写死 timezone(timedelta(hours=-4))：网页小时 + 4 = UTC。
+⚠️ 不要用 America/New_York：11 月夏令时结束后它会自动切 UTC-5，
+   网页 06:00 会被存成 UTC 11:00（正确是 UTC 10:00），其后全部错位 1 小时。
 
 用法：
   python scripts/data_fetcher/fetch_muskmeter.py                          # 抓默认 URL（滚动窗口），打印矩阵（不写库）
@@ -64,8 +65,9 @@ def _default_url() -> str:
     return (f"{DEFAULT_BASE}?start={now - 7 * 86400}&end={now}"
             "&eventType=weekly&source=3")
 
-# 页面矩阵时区：美东。用 IANA 时区名而非固定 -4，自动处理冬令时切换
-PAGE_TZ = "America/New_York"
+# 页面矩阵小时标签全年固定 UTC-4（已在另一平台验证），不随夏令时变化。
+# 换算规则：网页小时 + 4 = UTC。禁止改用 America/New_York。
+PAGE_TZ = timezone(timedelta(hours=-4))
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -201,8 +203,7 @@ def parse_heatmap(html: str, end_ts: int):
       title: 页面事件标题，如 'Elon Musk # tweets October 23 - October 30, 2026?'
       records: [{date_et: 'YYYY-MM-DD', hour: 0..23, count: int|None, ts_utc: int, future: bool}]
     """
-    from zoneinfo import ZoneInfo
-    tz = ZoneInfo(PAGE_TZ)
+    tz = PAGE_TZ
 
     day_header_re = (r'day-name svelte-[\w-]+">([A-Za-z]{3})</div>\s*'
                      r'<div class="day-number svelte-[\w-]+">(\d+)<')
@@ -261,7 +262,7 @@ def parse_heatmap(html: str, end_ts: int):
     # ---- 小时行（仅限主表块内，避免混入其他 meter 的数据） ----
     # 按 hour-label 切分；只保留 HH:MM 形式（排除 Total/Trend/空表头）
     parts = re.split(r'hour-label svelte-[\w-]+">', block)
-    now_utc = datetime.now(tz=None).astimezone().timestamp()
+    now_utc = time.time()
 
     records = []
     for seg in parts[1:]:
@@ -285,7 +286,7 @@ def parse_heatmap(html: str, end_ts: int):
             else:
                 count = None
 
-            # 美东时间 → UTC 时间戳（zoneinfo 自动处理夏令时）
+            # 页面小时 → UTC 时间戳：全年固定 UTC-4，网页小时 + 4 = UTC
             dt_et = datetime(day_date.year, day_date.month, day_date.day,
                              hour, 0, tzinfo=tz)
             ts_utc = int(dt_et.timestamp())
@@ -437,8 +438,8 @@ def save_to_db(records, fill_only=True, apply=False):
             actions.append(('update', original_time, db[key], count))
 
     if apply:
-        from zoneinfo import ZoneInfo
-        tz = ZoneInfo(PAGE_TZ)
+        # 与解析端一致：页面小时全年按 UTC-4 换算（网页小时 + 4 = UTC）
+        tz = PAGE_TZ
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
         for action, original_time, old, count in actions:
