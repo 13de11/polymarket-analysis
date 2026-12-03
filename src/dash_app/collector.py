@@ -24,7 +24,7 @@ import json
 import hmac
 import time
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from flask import jsonify, request
 
@@ -74,20 +74,37 @@ def _http_get_json(url: str, params: dict):
 
 
 def _active_event_ids(conn) -> list:
-    """end_date >= now 的事件（PA 库内已有的事件；新事件靠本地周更同步进来）"""
-    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    """优先取 end_date >= now 的事件；空窗期退回最近 7 天刚结束的事件。
+
+    GA 价格任务只按这里返回的事件拉 token。若一段时间内没有新事件上线，
+    PA 库里会一个"未结束事件"都没有，/collect/tokens 返回空列表，
+    price-push 直接报"没有活跃市场的 token"并失败。这里做兜底：
+    1) 有进行中事件 → 只返回它们（与原来行为完全一致）；
+    2) 一个都没有 → 返回最近 7 天刚结束的事件；
+    3) 连 7 天内也没有 → 返回库里最晚结束的 10 个事件（极端长期空窗兜底）。
+    """
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=7)
     rows = conn.execute("SELECT id, slug, end_date FROM events").fetchall()
-    ids = []
+    active, recent = [], []
     for event_id, slug, end_date in rows:
         try:
             end_dt = datetime.fromisoformat(str(end_date).replace("Z", "+00:00"))
             if end_dt.tzinfo is None:
                 end_dt = end_dt.replace(tzinfo=timezone.utc)
-            if end_dt >= datetime.now(timezone.utc):
-                ids.append(event_id)
-        except ValueError:
+        except (ValueError, TypeError):
             continue
-    return ids
+        if end_dt >= now:
+            active.append(event_id)
+        elif end_dt >= cutoff:
+            recent.append(event_id)
+    if active:
+        return active
+    if recent:
+        return recent
+    # 极端情况：库里事件全部早已结束，取最晚的 10 个，避免再次返回空
+    latest = sorted((r for r in rows if r[2]), key=lambda r: str(r[2]), reverse=True)[:10]
+    return [r[0] for r in latest]
 
 
 def collect_prices(limit_markets: int = None, backfill_hours: int = 2) -> dict:
