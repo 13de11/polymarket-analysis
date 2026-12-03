@@ -94,7 +94,11 @@ def _event_tweet_stats(event_row) -> dict:
     start_raw = event_row['game_start_time'] if event_row['game_start_time'] else event_row['start_date']
     start_dt = pd.to_datetime(start_raw, format='mixed', utc=True)
     end_dt = pd.to_datetime(event_row['end_date'], format='mixed', utc=True)
-    start_ts, end_ts = int(start_dt.timestamp()), int(end_dt.timestamp())
+    # 右边界钉死在 UTC 16:00：muskmeter 网页小时标签全年固定 UTC-4，事件
+    # 结束那一格（UTC 16:00）不算，最后计入 UTC 15:00。Polymarket 的 end_date
+    # 11 月起按冬令时变成 17:00Z，直接用会把 16:00 那格多算进来。
+    end_fixed = end_dt.replace(hour=16, minute=0, second=0, microsecond=0)
+    start_ts, end_ts = int(start_dt.timestamp()), int(end_fixed.timestamp())
     duration_h = max((end_ts - start_ts) / 3600, 1)
 
     df = run_query("""
