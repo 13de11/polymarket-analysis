@@ -475,6 +475,87 @@ def save_to_db(records, fill_only=True, apply=False):
     return inserted, updated, skipped_diff
 
 
+def replace_window_atomic(records, apply=False):
+    """整窗替换：调用方必须已抓全并校验通过；这里只负责一次事务内删除+写入。
+
+    与 save_to_db 的逐行 UPDATE 不同，本函数按页面原始时间作唯一键：
+    同一事务里删掉旧行、再按固定 UTC-4 重新插入。任何一步失败整体回滚，
+    绝不会出现"删了没写回"。
+
+    返回 (写入行数, 新增行数, 替换行数)
+    """
+    import sqlite3
+    from scripts.data_fetcher.config import DB_PATH
+
+    ABNORMAL = 805
+    items = {}
+    for r in records:
+        if r['future'] or r['count'] is None or r['count'] == ABNORMAL:
+            continue
+        key = (r['date_et'], r['hour'])
+        original_time = f"{r['date_et']} {r['hour']:02d}:00"
+        dt_page = datetime.strptime(original_time, '%Y-%m-%d %H:%M').replace(tzinfo=PAGE_TZ)
+        dt_utc = dt_page.astimezone(timezone.utc)
+        items[key] = (original_time, dt_utc.isoformat(timespec='seconds'),
+                      int(dt_utc.timestamp()), r['count'])
+
+    if not items:
+        raise RuntimeError("整窗替换为 0 条记录，拒绝执行（防止清空数据）")
+
+    if not apply:
+        print(f"  （预览）待写入 {len(items)} 行，未动数据库")
+        return len(items), 0, 0
+
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        keys = list(items.keys())
+        old = {}
+        # 先记录旧值，用于统计和事后逐行校验
+        for i in range(0, len(keys), 500):
+            chunk = keys[i:i + 500]
+            ph = ','.join(['?'] * len(chunk))
+            for ot, c in conn.execute(
+                    f"SELECT original_time, tweet_count FROM tweet_counts "
+                    f"WHERE original_time IN ({ph})",
+                    [f"{d} {h:02d}:00" for d, h in chunk]):
+                old[ot] = c
+
+        # 删除只针对本次会被重新写入的键，缺失/异常格子的旧行原样保留
+        for i in range(0, len(keys), 500):
+            chunk = keys[i:i + 500]
+            conn.executemany(
+                "DELETE FROM tweet_counts WHERE original_time = ?",
+                [(f"{d} {h:02d}:00",) for d, h in chunk])
+
+        conn.executemany(
+            "INSERT INTO tweet_counts "
+            "(original_time, utc_time, timestamp_unix_utc, tweet_count) "
+            "VALUES (?, ?, ?, ?)", list(items.values()))
+
+        # 逐行校验写入结果；任一不符立即抛错，事务整体回滚
+        bad = []
+        for key, (ot, _utc_s, unix_ts, count) in items.items():
+            row = conn.execute(
+                "SELECT tweet_count, timestamp_unix_utc FROM tweet_counts "
+                "WHERE original_time = ?", (ot,)).fetchone()
+            if row is None or row[0] != count or row[1] != unix_ts:
+                bad.append(ot)
+        if bad:
+            raise RuntimeError(f"写入校验失败 {len(bad)} 行，事务回滚：{bad[:3]}")
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    inserted, updated = len(items) - len(old), len(old)
+    print(f"  整窗写入完成：{len(items)} 行（新增 {inserted}，替换 {updated}），事务已提交")
+    return len(items), inserted, updated
+
+
 def main():
     parser = argparse.ArgumentParser(description="muskmeter 推文小时计数爬虫")
     parser.add_argument('--url', default=None,
